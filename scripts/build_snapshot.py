@@ -262,6 +262,7 @@ def parse_report(html: str) -> dict:
     if not grid or width == 0:
         return {"title": None, "subtitle": None, "period": None,
                 "printedPeriod": None, "wilayah": {}, "columns": [], "rows": [],
+                "columnGroups": [], "colNumbers": None, "rows": [],
                 "empty": True, "emptyReason": "empty-table"}
 
     # JasperReports menandai hasil kosong dengan teks khusus, bukan tabel kosong.
@@ -271,6 +272,7 @@ def parse_report(html: str) -> dict:
     if "DATA TIDAK DITEMUKAN" in flat_upper:
         return {"title": None, "subtitle": None, "period": None,
                 "printedPeriod": None, "wilayah": {}, "columns": [], "rows": [],
+                "columnGroups": [], "colNumbers": None, "rows": [],
                 "empty": True, "emptyReason": "no-data"}
 
     def is_table_header_row(row: list[str]) -> bool:
@@ -398,10 +400,13 @@ def parse_report(html: str) -> dict:
 
     if header_idx is None:
         body = [r for r in grid if any(r)]
+        has_body = any(any(x.strip() for x in r) for r in body)
         return {"title": title, "subtitle": subtitle, "period": period,
                 "printedPeriod": printed_period,
-                "wilayah": wilayah, "columns": [], "rows": body,
-                "empty": not any(any(x.strip() for x in r) for r in body)}
+                "wilayah": wilayah, "columns": [], "colNumbers": None,
+                "columnGroups": [], "rows": body,
+                "empty": not has_body,
+                "emptyReason": None if has_body else "empty-table"}
 
     def numeric_count(row: list[str]) -> int:
         return sum(1 for v in row if v and re.fullmatch(r"[\d.,\-]+", v))

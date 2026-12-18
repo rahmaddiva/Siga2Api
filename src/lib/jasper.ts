@@ -202,7 +202,9 @@ const EMPTY: ParsedReport = {
 }
 
 export function parseReport(html: string): ParsedReport {
-  const { grid, spans } = expandGrid(html)
+  const expanded = expandGrid(html)
+  const { grid } = expanded
+  let { spans } = expanded
   const width = Math.max(0, ...grid.map((r) => r.length))
   if (grid.length === 0 || width === 0) return { ...EMPTY }
 
@@ -303,11 +305,19 @@ export function parseReport(html: string): ParsedReport {
   for (let i = 0; i < grid.length; i++) {
     const vals = grid[i].filter((v) => v)
     if (vals.length < 3) continue
-    // Python: `any(h in v.upper() for h in HEADER_HINT)` — substring, bukan
-    // token persis. Berbeda dari `isTableHeaderRow` yang memakai token-set.
-    if (vals.some((v) => HEADER_HINT.some((h) => v.toUpperCase().includes(h)))) {
+    if (isTableHeaderRow(grid[i])) {
       headerIdx = i
       break
+    }
+  }
+  if (headerIdx === null) {
+    for (let i = 0; i < grid.length; i++) {
+      const vals = grid[i].filter((v) => v)
+      if (vals.length < 3) continue
+      if (vals.some((v) => HEADER_HINT.some((h) => v.toUpperCase().includes(h)))) {
+        headerIdx = i
+        break
+      }
     }
   }
 
@@ -338,6 +348,13 @@ export function parseReport(html: string): ParsedReport {
   const indexRows: string[][] = []
   let dataStart: number | null = null
 
+  const isDataRow = (row: string[]) => {
+    const vals = row.filter((v) => v.trim())
+    if (vals.length < 2) return false
+    if (vals.filter((v) => /^[\d.,-]+$/.test(v)).length >= 2) return true
+    if (/^\d{4,}$/.test(vals[0])) return true
+    return /^\d{1,4}$/.test(vals[0]) && vals.slice(1).some((v) => /[A-Za-z]{3,}/.test(v))
+  }
   for (let i = headerIdx; i < grid.length; i++) {
     const row = grid[i]
     if (!row.some((v) => v.trim())) continue
@@ -418,6 +435,8 @@ export function parseReport(html: string): ParsedReport {
       )
       if (colNumbers) colNumbers = colNumbers.slice(lo, hi + 1)
       columnGroups = columnGroups.slice(lo, hi + 1)
+      // Rentang sel ikut digeser agar indeksnya tetap sejajar `columns`.
+      spans = spans.map((row) => row.map(([start, cs, txt]): Span => [start - lo, cs, txt]))
     }
   }
 
