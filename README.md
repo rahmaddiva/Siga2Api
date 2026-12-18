@@ -43,6 +43,47 @@ bun run build        # -> dist/
 bun run preview
 ```
 
+Di `bun run dev` ada tombol **refresh** kecil di kaki sidebar (sebelah tulisan sumber/snapshot).
+Klik → panel memilih mode: **"Bulan ini saja · cepat"** atau **"Panen penuh"** (bulan lalu
+bila ≤7 hari sejak ganti bulan + seluruh laporan tahunan). `POST /api/snapshot` di
+`vite.config.ts` menjalankan `scripts/refresh.sh`; selama panen berjalan muncul panel progres
+(lama berjalan + 10 baris log terakhir), lalu halaman dimuat ulang otomatis bila exit code 0.
+Kalau gagal (mis. `python` tidak ada di PATH atau bash yang terpilih adalah WSL), panel
+menampilkan **exit code + ekor log** dan tombol "Coba lagi" — dulu tombol ini diam lalu
+reload, sehingga kegagalan tidak terlihat. Bash dicari di `SIGA_BASH` →
+`C:\Program Files\Git\bin\bash.exe` → `/bin/bash`; set `SIGA_BASH` bila bash Anda di lokasi
+lain. Di build produksi tombolnya tetap tampil, tetapi membuka panel **info** berisi tanggal
+snapshot terakhir dan perintah penyegaran (`refresh.sh` → `bun run build` → deploy), karena
+situs statis tidak punya proses Python untuk memanen.
+
+---
+
+## Deploy (Firebase Hosting)
+
+Situs statis, jadi deploy = unggah `dist/`:
+
+```bash
+bun run build
+npx -y firebase-tools@latest deploy --only hosting
+```
+
+| Item | Nilai |
+|---|---|
+| Project | `siga-tanah-laut` (`.firebaserc`) |
+| URL | https://siga-tanah-laut.web.app |
+| Direktori | `dist` (`firebase.json`) |
+
+`firebase.json` sengaja **tanpa `rewrites`**: navigasi memakai hash (`#/yankb/…`), jadi
+semua rute ditangani klien; permintaan `/data/…json` yang tidak ada harus tetap 404, bukan
+dibalas `index.html`. Header cache: `index.html`, `/`, `sw.js`, `manifest.webmanifest`
+→ `no-cache` (supaya deploy baru langsung terpakai); `/assets/**` → immutable 1 tahun
+(nama ber-hash); `/data/**` → `max-age=300` (service worker memakai
+stale-while-revalidate).
+
+Tombol refresh snapshot di produksi hanya menampilkan cara menyegarkan (tanggal snapshot +
+perintah `refresh.sh`, build, deploy) — tidak memanggil backend apa pun, karena situs statis
+tidak punya proses Python. Di `bun run dev` tombol yang sama menjalankan panen sungguhan.
+
 ---
 
 ## Periode (bulan / tahun)
@@ -59,18 +100,29 @@ periode kosong, muncul peringatan kuning di atas tabel.
 
 ### Penyegaran otomatis bulanan
 
-`scripts/refresh.sh` memanen ulang snapshot untuk **bulan lalu + bulan ini** (plus seluruh
-laporan tahunan tahun berjalan), lalu menyusun ulang `index.json`.
+`scripts/refresh.sh` memanen ulang snapshot, lalu menyusun ulang `index.json`. Ada dua mode:
 
 ```bash
-./scripts/refresh.sh              # bulan lalu + bulan ini + tahunan
-./scripts/refresh.sh --max 5      # uji cepat, hanya 5 job per tahap
+./scripts/refresh.sh --fast        # HANYA bulan berjalan (±¼ waktu)
+./scripts/refresh.sh               # penuh: bulan ini + bulan lalu (bila ≤7 hari
+                                   # sejak ganti bulan) + seluruh laporan tahunan
+./scripts/refresh.sh --max 5       # uji cepat, hanya 5 job per tahap
 ```
 
-Kenapa bulan lalu ikut diambil: data SIGA masih bisa disusulkan setelah bulan berganti,
-jadi bulan yang baru selesai diambil ulang dengan `--force`. `index.json` digabung **per
-periode**, jadi periode lama tidak hilang (terlihat di log: `merge index: 1861 periode
-lama dipertahankan`).
+Kenapa bulan lalu hanya diambil di awal bulan: data SIGA masih bisa disusulkan setelah bulan
+berganti, tetapi peluangnya mengecil setelah seminggu. Batasnya bisa diubah lewat
+`SIGA_FORCE_PREV_DAYS` (default `7`); setelah itu hanya bulan berjalan yang di-`--force`.
+`index.json` digabung **per periode**, jadi periode lama tidak hilang (terlihat di log:
+`merge index: 1948 periode lama dipertahankan`).
+
+**Laporan yang templatnya tidak ada tidak diambil ulang.** `KNOWN_EMPTY` di
+`scripts/build_snapshot.py` memuat 13 tabel `Dallap-RekapBulanan` (`Tabel1A`, `Tabel2*`,
+`Tabel3*`, `Tabel4*`) dan 8 tabel `YanKB-Tahunan` `Tabel12/13*` yang server-nya selalu
+membalas body 0 byte. Periode itu ditulis sekali sebagai `no-data`; untuk mencoba ulang
+(setelah pemilik SIGA memperbaiki templatnya) jalankan dengan `--retry-known-empty`.
+
+**Retry lebih pendek.** `fetch()` memakai 3 percobaan dengan timeout 30 s (dulu 4 × 45 s),
+supaya satu laporan yang macet tidak menahan panen bermenit-menit.
 
 **Token tidak diperlukan.** Endpoint laporan SIGA saat ini membalas tanpa header
 `Authorization` (temuan `reverse-engineering.md` §13.1), jadi cron tidak menyimpan secret
@@ -123,6 +175,19 @@ Catatan:
 
 - **YAN KB tidak punya dimensi desa.** Barisnya daftar faskes, bukan wilayah; dropdown
   desa dinonaktifkan dan diberi keterangan. `kecamatanId` tetap menyaring faskes.
+  Ini terverifikasi live (kec. Takisung, Nov 2026): 34 tabel tahunan tidak mencetak
+  kolom `DESA`/`KELURAHAN`, dan tabel bulanan yang judul kolomnya `KELURAHAN` justru
+  mengisinya dengan **nama faskes** ("Polindes Takisung", "PMB SITI NGATMINAH") — 0 dari
+  210 sel bernilai nama desa. Pemetaan faskes→desa memang ada di SIGA
+  (`getListFaskesByKabupaten`), tetapi endpoint itu menolak tanpa token, jadi penyaringan
+  nama tidak bisa dibuat akurat dan sengaja tidak dipaksakan.
+- **Sebagian laporan DALLAP tetap berbaris di atas desa.** Diuji seluruh 73 laporan
+  tahunan DALLAP (kec. Takisung, Nov 2026): 51 mengembalikan baris desa; 10 tidak punya
+  kolom desa sama sekali (mis. `Tabel20A`–`20F`, `Tabel21B`/`21C`, `Tabel22`), dan
+  `Tabel20` (baris kabupaten), `Tabel21` (baris kecamatan), serta `Tabel22D` (template
+  sumber mengembalikan halaman terfragmentasi) tidak berbaris desa. Untuk laporan seperti
+  itu, memilih desa menampilkan banner **"Laporan ini tidak dirinci per desa"** —
+  bukan tabel kosong tanpa penjelasan.
 - Pilihan wilayah **direset** saat laporan diganti, karena tiap kecamatan punya daftar desa
   sendiri dan tidak semua modul dirinci per desa.
 - Data live butuh koneksi internet. Kalau gagal, muncul banner kuning dan tabel snapshot
@@ -260,6 +325,31 @@ lengkapnya ada di `AGENTS.md` §10. `index.json` digabung **per periode**
 tidak menghapus periode lain dari laporan yang sama. Entri lama yang berkasnya sudah
 tidak ada di disk dibuang, supaya index tidak menunjuk berkas hilang.
 
+#### Scrapling (transport + login opsional)
+
+`scripts/scrape_siga.py` membungkus mesin panen yang sama dengan **Scrapling**
+(`curl_cffi`/impersonate Chrome), plus login HTTP atau browser stealth. Kredensial
+hanya lewat environment, tidak pernah ditulis ke file:
+
+```bash
+# sekali: venv + scrapling (termasuk extra AI/MCP)
+python -m venv .venv-sigascrape
+.venv-sigascrape/Scripts/python -m pip install "scrapling[ai]>=0.5.3"
+
+# panen; tanpa login pun jalan, dengan login:
+SIGA_USER='<username>' SIGA_PASS='<password>' \
+  .venv-sigascrape/Scripts/python scripts/scrape_siga.py \
+  --years 2026 --months 1-12 --workers 3 --out public/data
+
+# cek koneksi saja
+.venv-sigascrape/Scripts/python scripts/scrape_siga.py --preflight-only
+```
+
+`scripts/refresh.sh` otomatis memakai `.venv-sigascrape` + `scrape_siga.py` bila
+tersedia (jatuh ke `build_snapshot.py` bila tidak). `--browser` memakai login lewat
+StealthySession bila WAF memblokir HTTP. Server MCP Scrapling:
+`.venv-sigascrape/Scripts/scrapling-mcp.exe` (stdio).
+
 ---
 
 ## Struktur
@@ -296,7 +386,7 @@ src/
     ThemeToggle.tsx          # pilih tema terang/gelap/ikuti sistem
     ui/                      # primitives shadcn/ui (button, card, table, alert, …)
   lib/route.ts               # parse/build hash deep-link (tanpa router)
-  lib/export.ts              # unduh CSV + Excel (SpreadsheetML)
+  lib/export.ts              # unduh CSV + Excel (.xlsx OOXML)
   lib/modules.ts             # ikon & metadata modul bersama
   lib/data.ts                # loader + label helper
   lib/jasper.ts              # parser HTML JasperReports (port dari build_snapshot.py)
@@ -486,7 +576,14 @@ cache SW akan menyajikan bundel basi.
 ### Ekspor
 
 Tombol **CSV** dan **Excel** mengunduh tabel yang sedang tampil (termasuk hasil
-saringan wilayah). Excel memakai SpreadsheetML 2003 (`.xls`, satu berkas XML) —
-bukan `.xlsx`, yang merupakan arsip ZIP dan butuh library. SpreadsheetML dibuka
-Excel/LibreOffice tanpa peringatan, mendukung header bertingkat, lebar kolom, tipe
-angka, dan freeze panes.
+saringan wilayah). Excel memakai format `.xlsx` asli (OOXML dalam arsip ZIP STORE yang
+dibangun sendiri di `src/lib/export.ts`, tanpa dependency). Header bertingkat ikut
+tergabung sesuai `columnGroups`, judul/metadata digabung selebar tabel, sel memakai
+border tipis + zebra, angka rata kanan dengan format ribuan, baris header dibekukan,
+lebar kolom menyesuaikan isi, dan tabel data punya autofilter.
+
+Laporan dengan bagian lanjutan (mis. DALLAP-RekapBulanan `Tabel1`/`1A`/`1B`/`1C`)
+menampilkan tombol **Excel gabungan**: satu workbook berisi semua bagian untuk periode
+yang dipilih (satu sheet per bagian; sub-tabel bertingkat seperti `Tabel1B` dipecah
+jadi beberapa sheet dengan kolom rapat). Tombol **PDF** membuka dialog cetak browser
+(Simpan sebagai PDF) memakai stylesheet cetak yang sudah ada (`@media print`).

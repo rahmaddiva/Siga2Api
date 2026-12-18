@@ -36,6 +36,23 @@ PII_REPORTS = {
     ("Pascasalin-Individu", None),
 }
 
+# Laporan yang server-nya SELALU membalas body 0 byte (diuji 2026-11 untuk semua
+# bulan, dengan/tanpa kabupaten/kecamatan, html & xlsx). Mengambil ulang = 4
+# percobaan dengan jeda tiap panen, tanpa hasil. File tetap ditulis sekali
+# sebagai `no-data` supaya katalog utuh; `--retry-known-empty` memaksa ulang
+# bila pemilik SIGA memperbaiki templatnya.
+KNOWN_EMPTY = {
+    "Dallap-RekapBulanan": {
+        "Tabel1A", "Tabel2", "Tabel2A", "Tabel2B", "Tabel2C",
+        "Tabel3", "Tabel3A", "Tabel3B", "Tabel3C",
+        "Tabel4", "Tabel4A", "Tabel4B", "Tabel4C",
+    },
+    "YanKB-Tahunan": {
+        "Tabel12", "Tabel12A", "Tabel12B", "Tabel12C",
+        "Tabel13", "Tabel13A", "Tabel13B", "Tabel13C",
+    },
+}
+
 # modul -> (service, daftar grup katalog, apakah pakai periode bulanan)
 MODULES = {
     "yankb": {
@@ -83,7 +100,7 @@ BASE = {
 
 # ---------------------------------------------------------------- HTTP
 
-def fetch(url, token=None, retries=4, timeout=45):
+def fetch(url, token=None, retries=3, timeout=30):
     """GET dengan retry.
 
     Server SIGA kadang membalas `200` dengan body kosong (0 byte) untuk laporan
@@ -214,6 +231,46 @@ def cell_text(inner: str) -> str:
     return re.sub(r"\s+", " ", txt).strip()
 
 
+def collapse_layout_columns(columns, column_groups, rows, col_numbers):
+    """Gabungkan kolom layout (colspan) yang kembar dan kosong.
+
+    Laporan seperti DALLAP-RekapBulanan Tabel1 memakai 22 kolom fisik untuk 4
+    kolom logis (NO, URAIAN, JUMLAH YANG ADA, JUMLAH YANG LAPOR). Ekspansi
+    colspan menghasilkan beberapa kolom bersebelahan dengan path header sama;
+    kolom setelah yang pertama tidak pernah berisi data, jadi dilebur ke
+    kolom pertama. Kolom Kosong di ujung kanan juga dibuang.
+    """
+    n = len(columns)
+    if n == 0 or not rows:
+        return columns, column_groups, rows, col_numbers
+
+    def grp(i):
+        return tuple(column_groups[i]) if i < len(column_groups) else ()
+
+    def used(i):
+        return any((r[i] if i < len(r) else "").strip() for r in rows)
+
+    keep = []
+    i = 0
+    while i < n:
+        keep.append(i)
+        j = i + 1
+        while j < n and grp(j) == grp(i) and columns[j] == columns[i] and not used(j):
+            j += 1
+        i = j
+    while keep and not used(keep[-1]):
+        keep.pop()
+    if not keep:
+        return columns, column_groups, rows, col_numbers
+
+    return (
+        [columns[i] for i in keep],
+        [column_groups[i] if i < len(column_groups) else [] for i in keep],
+        [[(r[i] if i < len(r) else "") for i in keep] for r in rows],
+        [col_numbers[i] for i in keep] if col_numbers and len(col_numbers) >= n else col_numbers,
+    )
+
+
 def parse_report(html: str) -> dict:
     """Parse satu halaman JasperReports menjadi {meta, columns, rows}.
 
@@ -261,7 +318,7 @@ def parse_report(html: str) -> dict:
 
     if not grid or width == 0:
         return {"title": None, "subtitle": None, "period": None,
-                "printedPeriod": None, "wilayah": {}, "columns": [], "rows": [],
+                "printedPeriod": None, "wilayah": {}, "columns": [],
                 "columnGroups": [], "colNumbers": None, "rows": [],
                 "empty": True, "emptyReason": "empty-table"}
 
@@ -271,7 +328,7 @@ def parse_report(html: str) -> dict:
     flat_upper = " ".join(v for row in grid for v in row).upper()
     if "DATA TIDAK DITEMUKAN" in flat_upper:
         return {"title": None, "subtitle": None, "period": None,
-                "printedPeriod": None, "wilayah": {}, "columns": [], "rows": [],
+                "printedPeriod": None, "wilayah": {}, "columns": [],
                 "columnGroups": [], "colNumbers": None, "rows": [],
                 "empty": True, "emptyReason": "no-data"}
 
@@ -324,7 +381,11 @@ def parse_report(html: str) -> dict:
         vals = [v for v in row if v]
         if not vals:
             continue
-        if is_table_header_row(row):
+        # Berhenti hanya di baris judul kolom yang PENUH (>=3 sel). Judul
+        # laporan seperti "JUMLAH TEMPAT PELAYANAN KB" juga cocok dengan
+        # heuristik header, dan dulu memotong pemindaian sebelum baris
+        # "TAHUN"/wilayah terbaca (live YAN KB per kecamatan).
+        if len(vals) >= 3 and is_table_header_row(row):
             break
         for key, val in wilayah_pairs(vals):
             wilayah.setdefault(key, val)
@@ -364,16 +425,78 @@ def parse_report(html: str) -> dict:
                 subtitle = t
 
     # --- 3. blok header
+    # Dokumen "LEMBAR SAMBUNGAN" (mis. DALLAP Tabel20D/21D/22D) memecah satu
+    # tabel matriks ke beberapa halaman; hasil parsenya bukan tabel utuh (0
+    # baris, atau "header" berupa baris angka). Menampilkannya sebagai tabel
+    # kosong menyesatkan — angkanya ada di HTML, hanya tidak tersusun.
+    if "LEMBAR SAMBUNGAN" in flat_upper:
+        return {
+            "title": title, "subtitle": subtitle, "period": period,
+            "printedPeriod": printed_period,
+            "wilayah": wilayah, "columns": [], "colNumbers": None,
+            "columnGroups": [], "rows": [], "empty": True,
+            "emptyReason": "layout-tak-terbaca",
+        }
+
     # Utamakan baris yang benar-benar berisi >=2 judul kolom. Heuristik lama
     # ("mengandung satu kata hint") menangkap baris METADATA seperti
     # "Kecamatan : TAKISUNG", sehingga header asli terlewat dan tabel bergeser
     # (Tabel22D: kolom ":" + "Kolom 12..30", nama desa tidak terbaca).
+    def is_index_row(row: list[str]) -> bool:
+        """Baris penomoran kolom: (1) (2) (3) 3=4+12+13 6=5/4*100 — bukan header/data."""
+        vals = [v for v in row if v]
+        if len(vals) < 3:
+            return False
+        # `/` dan `%` ikut diizinkan: rumus kolom sering ditulis "6 = 5/4*100".
+        # Aman karena semua sel harus pendek & numerik — baris data selalu punya
+        # nama kecamatan/desa, yang tidak cocok dengan pola ini.
+        return all(re.fullmatch(r"[\d\s.,=+\-∑Σ()*/%]*", v) and len(v) <= 14 for v in vals)
+
+    def numeric_count(row: list[str]) -> int:
+        return sum(1 for v in row if v and re.fullmatch(r"[\d.,\-]+", v))
+
+    def is_data_row(row: list[str]) -> bool:
+        """Baris data, bukan lanjutan header.
+
+        Dua bentuk yang harus dikenali:
+        - baris dengan >=2 sel numerik (tabel angka biasa);
+        - baris berpola "kode | teks": kode 4+ digit (YAN KB per kecamatan) atau
+          nomor baris 1-3 digit diikuti nama (mis. "1 | TAKISUNG | 21 | 16") —
+          tabel dengan penanda `V` hanya punya SATU sel numerik.
+        """
+        vals = [v for v in row if v.strip()]
+        if len(vals) < 2:
+            return False
+        first = vals[0]
+        if numeric_count(row) >= 2 or re.fullmatch(r"\d{4,}", first):
+            return True
+        return bool(re.fullmatch(r"\d{1,4}", first)
+                    and any(re.search(r"[A-Za-z]{3,}", v) for v in vals[1:]))
+
+    def is_table_header_row(row: list[str]) -> bool:
+        """Baris judul kolom tabel (bukan metadata), mis. NO/KODE/KECAMATAN.
+
+        Sel dipecah jadi kata: label gabungan seperti "DESA/KELURAHAN" atau
+        "JUMLAH KELOMPOK KEGIATAN ..." tidak pernah cocok bila dibandingkan utuh,
+        sehingga header asli terlewat dan seluruh tabel bergeser (Tabel22D
+        berakhir dengan kolom ":" dan "Kolom 12..30").
+        """
+        toks: set[str] = set()
+        for v in row:
+            for w in re.split(r"[^A-Za-z0-9]+", v.upper()):
+                if w:
+                    toks.add(w)
+        return len(toks & set(HEADER_HINT)) >= 2
+
+    # Heuristik header: baris dengan >=2 kata kunci judul kolom, lalu cadangan
+    # "mengandung minimal satu kata kunci". Dokumen yang labelnya terpecah ke
+    # beberapa baris dan tidak punya satu baris pun dengan dua kata kunci masih
+    # bisa salah; menanganinya butuh parser sadar-layout (tabel header & body
+    # dicetak sebagai tabel terpisah dengan origin kolom berbeda).
     header_idx = None
     for i, row in enumerate(grid):
         vals = [v for v in row if v]
-        if len(vals) < 3:
-            continue
-        if is_table_header_row(row):
+        if len(vals) >= 3 and is_table_header_row(row):
             header_idx = i
             break
     if header_idx is None:
@@ -384,16 +507,6 @@ def parse_report(html: str) -> dict:
             if any(any(h in v.upper() for h in HEADER_HINT) for v in vals):
                 header_idx = i
                 break
-
-    def is_index_row(row: list[str]) -> bool:
-        """Baris penomoran kolom: (1) (2) (3) 3=4+12+13 6=5/4*100 — bukan header/data."""
-        vals = [v for v in row if v]
-        if len(vals) < 3:
-            return False
-        # `/` dan `%` ikut diizinkan: rumus kolom sering ditulis "6 = 5/4*100".
-        # Aman karena semua sel harus pendek & numerik — baris data selalu punya
-        # nama kecamatan/desa, yang tidak cocok dengan pola ini.
-        return all(re.fullmatch(r"[\d\s.,=+\-∑Σ()*/%]*", v) and len(v) <= 14 for v in vals)
 
     def has_text(row: list[str]) -> bool:
         return any(re.search(r"[A-Za-z]{2,}", v) for v in row)
@@ -422,7 +535,7 @@ def parse_report(html: str) -> dict:
         if is_index_row(row):
             index_rows.append(row)
             continue
-        if i > header_idx and numeric_count(row) >= 2:
+        if i > header_idx and is_data_row(row):
             data_start = i
             break
         header_rows.append(row)
@@ -548,6 +661,10 @@ def parse_report(html: str) -> dict:
             filled.append(index_label(i))
     columns = filled
 
+    # --- 7. kolom layout (colspan) yang kembar & kosong dilebur
+    columns, column_groups, rows, col_numbers = collapse_layout_columns(
+        columns, column_groups, rows, col_numbers)
+
     # `printedPeriod` = label periode apa adanya dari halaman. `periodStatus`
     # TIDAK dihitung di sini: parse_report murni HTML->dict dan tidak tahu
     # periode yang diminta. Status dihitung pemanggil (lihat `work`).
@@ -657,6 +774,9 @@ def main():
                     help="bulan untuk laporan bulanan: '1-10' atau '1,2,3'")
     ap.add_argument("--out", default="public/data")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--retry-known-empty", action="store_true",
+                    help="ambil ulang laporan yang biasanya body 0 byte "
+                         "(lihat KNOWN_EMPTY)")
     ap.add_argument("--only", default=None, help="modul: yankb|dallap|krs|elsimil")
     ap.add_argument("--max", type=int, default=0, help="batasi jumlah job (0=semua)")
     ap.add_argument("--workers", type=int, default=10)
@@ -746,9 +866,50 @@ def main():
             "filter": filt, "fetchedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "source": "SIGA BKKBN — snapshot statis",
         }
+
+        # Laporan yang templatnya tidak ada (body 0 byte) tidak perlu diambil
+        # ulang tiap panen: 4 percobaan dengan jeda, hasilnya tetap sama.
+        if not args.retry_known_empty and rep["reportName"] in KNOWN_EMPTY.get(cat, ()):
+            if os.path.exists(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        cached = json.load(f)
+                    # Stub `fetch-error` lama diganti `no-data`: sebabnya bukan
+                    # gangguan jaringan, templatnya memang tidak ada.
+                    if not cached.get("error") and cached.get("emptyReason") == "no-data":
+                        return ("cache", job, cached, fname)
+                except Exception:  # noqa: BLE001
+                    pass
+            stub = {"title": rep["reportName"],
+                    "subtitle": rep.get("reportDescription", ""),
+                    "period": None, "printedPeriod": None, "printedYear": None,
+                    "periodStatus": "unknown",
+                    "wilayah": {}, "columns": [], "columnGroups": [], "rows": [],
+                    "empty": True, "emptyReason": "no-data", **base_meta}
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(stub, f, ensure_ascii=False, separators=(",", ":"))
+            return ("skip", job, stub, fname)
+
         try:
+            t0 = time.monotonic()
             html = fetch(url, token)
+            took = time.monotonic() - t0
+            if took >= 10:
+                print(f"  SLOW {mod}/{rep['reportName']}/{key} {took:.0f}s",
+                      file=sys.stderr)
         except Exception as e:  # noqa: BLE001
+            # Satu gangguan jaringan tidak boleh menghapus hasil panen yang sah:
+            # bila berkas lama sudah terparse tanpa error, biarkan apa adanya.
+            prev = None
+            if os.path.exists(path):
+                try:
+                    with open(path, encoding="utf-8") as f:
+                        prev = json.load(f)
+                except Exception:  # noqa: BLE001
+                    prev = None
+            if prev and not prev.get("error"):
+                return ("kept", job, prev, fname)
+
             stub = {"title": rep["reportName"],
                     "subtitle": rep.get("reportDescription", ""),
                     "period": None, "printedPeriod": None, "printedYear": None,
@@ -784,6 +945,11 @@ def main():
                 err += 1
                 print(f"  ERR  {mod}/{rep['reportName']}/{key}: "
                       f"{parsed.get('error', '')[:70]}", file=sys.stderr)
+            elif status == "kept":
+                err += 1
+                print(f"  KEEP {mod}/{rep['reportName']}/{key}: gagal ambil ulang, "
+                      f"berkas lama ({parsed.get('fetchedAt', '?')}) dipertahankan",
+                      file=sys.stderr)
             elif status == "ok":
                 ok += 1
                 note = "kosong" if parsed["empty"] else f"{len(parsed['rows'])} baris"

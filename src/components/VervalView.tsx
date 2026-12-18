@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, Download, FileSpreadsheet, Loader2, Radio } from 'lucide-react'
+import { AlertTriangle, Download, FileSpreadsheet, Loader2, Printer, Radio } from 'lucide-react'
 
 import type { ReportData } from '@/lib/data'
 import { fetchVerval, VERVAL_COLUMNS, type VervalData } from '@/lib/verval'
@@ -180,6 +180,16 @@ export function VervalView({
             >
               <FileSpreadsheet />
               Excel
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={!table || table.empty}
+              onClick={() => window.print()}
+              title="Cetak atau simpan sebagai PDF"
+            >
+              <Printer />
+              PDF
             </Button>
           </div>
         </div>

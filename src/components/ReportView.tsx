@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { AlertTriangle, ChevronRight, Download, FileSpreadsheet, Loader2, Radio } from 'lucide-react'
+import { AlertTriangle, ChevronRight, Download, FileSpreadsheet, Loader2, Printer, Radio } from 'lucide-react'
 
 import type { PeriodEntry, ReportData, ReportEntry } from '@/lib/data'
 import { cleanDescription, isAllDataZero, loadReport, prettyGroup } from '@/lib/data'
 import { fetchLiveReport, type LiveResult } from '@/lib/live'
 import { DESA_AWARE_MODULES, loadWilayah } from '@/lib/wilayah'
-import { downloadExcel } from '@/lib/export'
+import { downloadExcel, downloadSeriesExcel } from '@/lib/export'
 import { DataTable } from '@/components/DataTable'
 import { PeriodPicker } from '@/components/PeriodPicker'
 import { WilayahPicker } from '@/components/WilayahPicker'
@@ -23,6 +23,8 @@ type Props = {
   onPeriodChange: (p: PeriodEntry) => void
   onWilayahChange: (kecamatanId: number | null, desaId: number | null) => void
   onDownload: (data: ReportData, suffix: string) => void
+  /** Laporan lanjutan se-seri (Tabel1/1A/1B/1C) untuk ekspor gabungan. */
+  series?: ReportEntry[]
   /** Kembali ke ringkasan modul (dashboard). */
   onBackToDashboard?: () => void
 }
@@ -69,15 +71,22 @@ export function ReportView({
   onWilayahChange,
   onDownload,
   onBackToDashboard,
+  series,
 }: Props) {
   const [data, setData] = useState<ReportData | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [seriesBusy, setSeriesBusy] = useState(false)
 
   const [live, setLive] = useState<LiveResult | null>(null)
   const [liveError, setLiveError] = useState<string | null>(null)
   const [liveLoading, setLiveLoading] = useState(false)
-  const [wilayah, setWilayah] = useState<{ kecNama: string; desaNama: string } | null>(null)
+  const [wilayah, setWilayah] = useState<{
+    kecNama: string
+    desaNama: string
+    /** Nama semua desa di kecamatan ini, untuk memeriksa apakah laporan berbaris desa. */
+    desaNames: string[]
+  } | null>(null)
 
   // Pilihan wilayah tidak berlaku lintas laporan: kecamatan berbeda punya
   // desa berbeda, dan tidak semua modul dirinci per desa.
@@ -156,7 +165,11 @@ export function ReportView({
         if (!alive) return
         const kec = w.kecamatan.find((k) => k.id === kecamatanId)
         const desa = kec?.desa.find((d) => d.id === desaId)
-        setWilayah({ kecNama: kec?.nama ?? '', desaNama: desa?.nama ?? '' })
+        setWilayah({
+          kecNama: kec?.nama ?? '',
+          desaNama: desa?.nama ?? '',
+          desaNames: (kec?.desa ?? []).map((d) => d.nama.trim().toUpperCase()),
+        })
       })
       .catch(() => {
         if (alive) setWilayah(null)
@@ -175,12 +188,45 @@ export function ReportView({
     return data
   }, [kecamatanId, live, data, wilayah])
 
+  /**
+   * Apakah laporan live ini benar-benar berbaris desa.
+   *
+   * Sebagian laporan (mis. DALLAP Tabel20/21/22D) tetap berbaris
+   * kabupaten/kecamatan walau `kecamatanId` diisi, sehingga pilihan desa
+   * menyaring habis semua baris. Tanpa pemeriksaan ini, tabel kosong itu
+   * terbaca sebagai "desa ini tidak punya data".
+   */
+  const liveHasDesaRows = useMemo(() => {
+    const names = wilayah?.desaNames ?? []
+    return Boolean(
+      live &&
+        names.length > 0 &&
+        live.rows.some((row) => row.some((cell) => names.includes(cell.trim().toUpperCase()))),
+    )
+  }, [live, wilayah])
+
   /** Akhiran nama berkas CSV agar unduhan tidak tertukar antar wilayah. */
   const downloadSuffix = wilayah
     ? `-${wilayah.kecNama.toLowerCase().replace(/[^a-z0-9]+/g, '-')}${
         wilayah.desaNama ? `-${wilayah.desaNama.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` : ''
       }`
     : ''
+
+  async function handleSeriesDownload() {
+    if (!period || !series || series.length < 2) return
+    setSeriesBusy(true)
+    try {
+      const parts: ReportData[] = []
+      for (const e of series) {
+        const p = e.periods.find((x) => x.key === period.key && !x.error)
+        if (!p) continue
+        parts.push(await loadReport(p.file))
+      }
+      if (parts.length > 0) downloadSeriesExcel(parts, downloadSuffix)
+    } finally {
+      setSeriesBusy(false)
+    }
+  }
 
   const periodSummary = useMemo(() => {
     const filled = entry.periods.filter((p) => !p.empty && !p.error)
@@ -259,6 +305,32 @@ export function ReportView({
             >
               <FileSpreadsheet />
               Excel
+            </Button>
+            {series && series.length > 1 && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleSeriesDownload}
+                disabled={!period || seriesBusy || kecamatanId !== null}
+                title={
+                  kecamatanId !== null
+                    ? 'Ekspor gabungan memakai snapshot kabupaten (pilih Semua kecamatan dulu)'
+                    : `Gabungan: ${series.map((s) => s.reportName).join(', ')}`
+                }
+              >
+                <FileSpreadsheet />
+                {seriesBusy ? 'Menyiapkan…' : 'Excel gabungan'}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => window.print()}
+              disabled={!view || view.empty}
+              title="Cetak atau simpan sebagai PDF"
+            >
+              <Printer />
+              PDF
             </Button>
           </div>
         </div>
@@ -368,6 +440,22 @@ export function ReportView({
               saat server stabil.
             </p>
             <p className="tabular text-xs opacity-80">{view.error}</p>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {/* Sebagian laporan (mis. DALLAP Tabel20/21/22D) tetap berbaris
+          kabupaten/kecamatan walau `kecamatanId` diisi, sehingga pilihan desa
+          menyaring habis semua baris. Itu bukan "tidak ada data" — beri tahu,
+          jangan tampilkan tabel kosong tanpa penjelasan. */}
+      {wilayah?.desaNama && live && !liveLoading && !liveHasDesaRows && live.rows.length > 0 && (
+        <Alert variant="warning" className="mb-4">
+          <AlertTriangle />
+          <AlertTitle>Laporan ini tidak dirinci per desa</AlertTitle>
+          <AlertDescription>
+            Server SIGA mengembalikan baris tingkat wilayah di atas desa untuk laporan ini, jadi
+            desa {wilayah.desaNama} tidak punya baris sendiri. Pilih{' '}
+            <em>Semua desa di kecamatan ini</em> untuk melihat rincian Kec. {wilayah.kecNama}.
           </AlertDescription>
         </Alert>
       )}

@@ -181,14 +181,18 @@ export function DataTable({ data }: { data: ReportData }) {
             ? 'Data tidak tersedia'
             : data.emptyReason === 'no-data'
               ? 'Server SIGA tidak menemukan data'
-              : 'Belum ada data untuk laporan ini'}
+              : data.emptyReason === 'layout-tak-terbaca'
+                ? 'Tabel sumber tidak bisa dibaca'
+                : 'Belum ada data untuk laporan ini'}
         </p>
         <p className="mt-1 max-w-md text-sm text-muted-foreground">
           {data.error
             ? 'Laporan ini gagal diambil saat snapshot dibuat. Lihat detail di atas.'
             : data.emptyReason === 'no-data'
               ? 'SIGA menjawab "HASIL PENCARIAN DATA TIDAK DITEMUKAN" untuk periode dan wilayah ini. Ini bukan kegagalan filter: laporan tersebut memang belum diisi pada tingkat Kabupaten Tanah Laut.'
-              : 'SIGA mengembalikan tabel kosong untuk periode dan wilayah ini. Coba periode lain, atau laporan ini memang belum diisi pada tingkat Kabupaten Tanah Laut.'}
+              : data.emptyReason === 'layout-tak-terbaca'
+                ? 'Dokumen yang dikembalikan SIGA berupa "lembar sambungan": satu tabel dipecah ke beberapa halaman sehingga barisnya tidak bisa disusun ulang. Angkanya ada di dokumen asli, tetapi tidak bisa ditampilkan di sini — bukan berarti datanya kosong.'
+                : 'SIGA mengembalikan tabel kosong untuk periode dan wilayah ini. Coba periode lain, atau laporan ini memang belum diisi pada tingkat Kabupaten Tanah Laut.'}
         </p>
       </div>
     )

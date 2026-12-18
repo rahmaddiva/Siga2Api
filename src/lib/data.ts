@@ -52,9 +52,11 @@ export type ReportData = {
   /**
    * "no-data"      = server menjawab "HASIL PENCARIAN DATA TIDAK DITEMUKAN"
    * "empty-table"  = halaman terparse tapi tanpa baris data
+   * "layout-tak-terbaca" = dokumen "LEMBAR SAMBUNGAN": tabel dipecah antar
+   *                  halaman sehingga tidak bisa disusun ulang
    * "fetch-error"  = pengambilan gagal saat snapshot dibuat
    */
-  emptyReason?: 'no-data' | 'empty-table' | 'fetch-error' | null
+  emptyReason?: 'no-data' | 'empty-table' | 'layout-tak-terbaca' | 'fetch-error' | null
   error?: string | null
   module: string
   moduleLabel: string

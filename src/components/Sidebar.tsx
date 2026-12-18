@@ -1,11 +1,13 @@
-import { useMemo, useState, type ReactNode } from 'react'
-import { ChevronRight, Search, type LucideIcon } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronRight, RefreshCw, Search, type LucideIcon } from 'lucide-react'
 
 import type { Index, ReportEntry } from '@/lib/data'
 import { cleanDescription, groupRank, prettyGroup } from '@/lib/data'
 import { FALLBACK_MODULE_ICON, LIVE_MODULE, MODULE_ICON } from '@/lib/modules'
 import { cn } from '@/lib/utils'
+import { sleep } from '@/lib/sleep'
 import { Input } from '@/components/ui/input'
+import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 
 type Props = {
@@ -60,6 +62,235 @@ function NavRow({
       <span className="flex-1 truncate leading-tight">{label}</span>
       {meta}
     </button>
+  )
+}
+
+/**
+ * Panen ulang snapshot lewat `POST /api/snapshot` (dev server).
+ *
+ * Sebelumnya tombol ini hanya memutar ikon lalu diam: bila `bash` yang dipakai
+ * adalah WSL (`C:\Windows\System32\bash.exe`), skrip gagal di dalam dan UI tetap
+ * menunggu tanpa pesan. Sekarang status proses dipantau (`running`/`exit`) dan
+ * ekor log ditampilkan, jadi progres panen terlihat dan kegagalan tidak hilang.
+ */
+function SnapshotButton({ generatedAt }: { generatedAt: string }) {
+  const [phase, setPhase] = useState<'idle' | 'choose' | 'info' | 'running' | 'error'>('idle')
+  const [log, setLog] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [startedAt, setStartedAt] = useState<number | null>(null)
+  const [, setTick] = useState(0)
+  const polling = useRef(false)
+
+  useEffect(() => {
+    if (phase !== 'running') return
+    const t = setInterval(() => setTick((n) => n + 1), 1000)
+    return () => clearInterval(t)
+  }, [phase])
+
+  /**
+   * Pantau proses sampai selesai. Dipakai setelah `POST` dan saat halaman
+   * dimuat ulang di tengah panen (`GET` melaporkan `running: true`), supaya
+   * panel progres tidak hilang hanya karena pengguna me-refresh tab.
+   */
+  async function follow() {
+    if (polling.current) return
+    polling.current = true
+    try {
+      for (;;) {
+        await sleep(1500)
+        const s = (await fetch('/api/snapshot').then((r) => r.json())) as {
+          running: boolean
+          log: string
+          exit: number | null
+          startedAt: number | null
+        }
+        if (s.log !== undefined) setLog(s.log)
+        if (s.startedAt) setStartedAt(s.startedAt)
+        if (!s.running) {
+          if (s.exit === 0) {
+            location.reload()
+            return
+          }
+          // Proses berhenti tanpa sukses: jangan reload, tampilkan sebabnya.
+          setError(
+            s.exit === null || s.exit === undefined
+              ? 'Proses refresh tidak pernah berjalan.'
+              : `Refresh gagal (exit ${s.exit}).`,
+          )
+          setPhase('error')
+          return
+        }
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setPhase('error')
+    } finally {
+      polling.current = false
+    }
+  }
+
+  // Halaman mungkin dimuat ulang di tengah panen: lanjutkan pemantauan.
+  useEffect(() => {
+    let alive = true
+    fetch('/api/snapshot')
+      .then((r) => r.json())
+      .then((s: { running: boolean; log: string; startedAt: number | null }) => {
+        if (!alive || !s.running) return
+        setPhase('running')
+        setLog(s.log ?? '')
+        setStartedAt(s.startedAt ?? Date.now())
+        void follow()
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  /**
+   * `mode === 'fast'` hanya memanen bulan berjalan; `full` menambah bulan lalu
+   * (bila masih awal bulan) dan seluruh laporan tahunan.
+   */
+  async function run(mode: 'fast' | 'full') {
+    setPhase('running')
+    setError(null)
+    setLog('')
+    setStartedAt(Date.now())
+    try {
+      const start = await fetch('/api/snapshot', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(mode === 'fast' ? { args: ['--fast'] } : {}),
+      })
+      // 409 = panen lain sedang jalan; cukup tunggu yang itu.
+      if (!start.ok && start.status !== 409) throw new Error(`HTTP ${start.status}`)
+      await follow()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+      setPhase('error')
+    }
+  }
+
+  const elapsed = startedAt ? Math.max(0, Math.round((Date.now() - startedAt) / 1000)) : 0
+  const tail = log.split('\n').filter((l) => l.trim()).slice(-10)
+
+  return (
+    <>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        className="shrink-0 text-muted-foreground"
+        disabled={phase === 'running'}
+        onClick={() => {
+          if (phase === 'choose' || phase === 'info') return setPhase('idle')
+          // Situs produksi statis tidak punya backend: tombol tetap ada supaya
+          // pengguna tahu cara menyegarkan, bukan menghilang tanpa penjelasan.
+          setPhase(import.meta.env.DEV ? 'choose' : 'info')
+        }}
+        aria-label="Panen ulang snapshot"
+        title={error ? `Gagal: ${error}` : 'Panen ulang snapshot (scripts/refresh.sh)'}
+      >
+        <RefreshCw className={phase === 'running' ? 'animate-spin' : undefined} />
+      </Button>
+
+      {phase === 'info' && (
+        <div
+          className="fixed right-3 bottom-3 z-50 w-[min(26rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-card p-3 shadow-lg"
+          role="dialog"
+          aria-label="Cara menyegarkan snapshot"
+        >
+          <p className="mb-1 text-sm font-medium">Snapshot terakhir</p>
+          <p className="tabular mb-2 text-xs text-muted-foreground">
+            {new Date(generatedAt).toLocaleString('id-ID')}
+          </p>
+          <p className="mb-2 text-xs leading-snug text-muted-foreground">
+            Situs ini statis — tidak ada proses Python di server, jadi panen tidak bisa dijalankan
+            dari halaman ini. Penyegaran dilakukan di komputer pengelola, lalu di-deploy ulang:
+          </p>
+          <pre className="thin-scroll overflow-auto rounded bg-muted px-2 py-1.5 font-mono text-[11px] leading-snug whitespace-pre-wrap text-muted-foreground">
+{`./scripts/refresh.sh --fast   # bulan berjalan saja
+./scripts/refresh.sh          # + bulan lalu & tahunan
+bun run build
+npx firebase-tools deploy --only hosting`}
+          </pre>
+          <div className="mt-2 text-right">
+            <Button variant="ghost" size="sm" onClick={() => setPhase('idle')}>
+              Tutup
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {phase === 'choose' && (
+        <div
+          className="fixed right-3 bottom-3 z-50 w-[min(24rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-card p-3 shadow-lg"
+          role="dialog"
+          aria-label="Pilih mode panen"
+        >
+          <p className="mb-2 text-sm font-medium">Segarkan snapshot</p>
+          <div className="flex flex-col gap-2">
+            <Button variant="default" size="sm" onClick={() => void run('fast')}>
+              Bulan ini saja · cepat
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void run('full')}>
+              Panen penuh · bulan ini + tahunan
+            </Button>
+          </div>
+          <p className="mt-2 text-[11px] leading-snug text-muted-foreground">
+            Mode cepat hanya mengambil laporan bulan berjalan. Mode penuh menambah bulan lalu
+            (bila masih ≤7 hari sejak ganti bulan) dan seluruh laporan tahunan.
+          </p>
+          <div className="mt-2 text-right">
+            <Button variant="ghost" size="sm" onClick={() => setPhase('idle')}>
+              Batal
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {phase !== 'idle' && phase !== 'choose' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={cn(
+            'fixed right-3 bottom-3 z-50 w-[min(24rem,calc(100vw-1.5rem))] rounded-lg border bg-card p-3 shadow-lg',
+            phase === 'error' ? 'border-destructive/50' : 'border-border',
+          )}
+        >
+          <div className="mb-2 flex items-center gap-2 text-sm">
+            {phase === 'running' ? (
+              <RefreshCw className="size-4 shrink-0 animate-spin text-primary" aria-hidden="true" />
+            ) : (
+              <span className="size-2 shrink-0 rounded-full bg-destructive" aria-hidden="true" />
+            )}
+            <span className="font-medium">
+              {phase === 'running' ? 'Memperbarui snapshot…' : 'Refresh gagal'}
+            </span>
+            {phase === 'running' && (
+              <span className="tabular ml-auto text-xs text-muted-foreground">{elapsed}s</span>
+            )}
+          </div>
+
+          {error && <p className="mb-2 text-xs text-destructive">{error}</p>}
+
+          <pre className="thin-scroll max-h-40 overflow-auto rounded bg-muted px-2 py-1.5 font-mono text-[11px] leading-snug whitespace-pre-wrap text-muted-foreground">
+            {tail.length ? tail.join('\n') : 'menunggu keluaran…'}
+          </pre>
+
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <p className="text-[11px] text-muted-foreground">
+              {phase === 'running' ? 'Halaman dimuat ulang otomatis setelah selesai.' : ''}
+            </p>
+            {phase === 'error' && (
+              <Button variant="outline" size="sm" onClick={() => void run('full')}>
+                Coba lagi
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    </>
   )
 }
 
@@ -275,10 +506,11 @@ export function Sidebar({
         </nav>
       </ScrollArea>
 
-      <div className="border-t border-border px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-2.5">
         <p className="text-[11px] leading-snug text-muted-foreground">
           Sumber: SIGA BKKBN · snapshot {new Date(index.generatedAt).toLocaleDateString('id-ID')}
         </p>
+        <SnapshotButton generatedAt={index.generatedAt} />
       </div>
     </div>
   )

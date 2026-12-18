@@ -258,6 +258,14 @@ Aturan yang tidak boleh dilanggar:
 4. **YAN KB tidak dirinci per desa** (barisnya faskes). `DESA_AWARE_MODULES` di
    `src/lib/wilayah.ts` adalah satu-satunya daftar modul yang boleh menampilkan dropdown
    desa. Perluas set itu hanya setelah membuktikan baris desa benar-benar muncul.
+   Bukti live 2026-11 (kec. Takisung 6157): 34 tabel tahunan **tidak** punya kolom
+   `DESA`/`KELURAHAN`, dan beberapa tabel bulanan yang mencetak judul `KELURAHAN`
+   ternyata mengisinya dengan **nama faskes** ("Polindes Takisung", "PMB SITI
+   NGATMINAH") — 0 dari 210 sel bernilai nama desa. Nama desa hanya muncul sebagai
+   bagian nama faskes ("Polindes Kuala Tambangan"), dan ejaannya pun bisa berbeda dari
+   `wilayah.json` ("Benua Lawas" vs "BANUA LAWAS"). Pemetaan faskes→desa yang akurat
+   hanya ada di `mutasi-alokon/siga/reg-mut-alo/getListFaskesByKabupaten`, yang
+   **membalas 401 tanpa token** — karena itu dropdown desa tetap dinonaktifkan.
 5. **Parser ganda harus tetap sinkron.** `src/lib/jasper.ts` adalah port 1:1 dari
    `parse_report()` di `scripts/build_snapshot.py`. Setiap perubahan aturan parsing harus
    dilakukan di KEDUA tempat; kalau tidak, data live dan snapshot akan berbeda bentuk
@@ -275,6 +283,14 @@ Aturan yang tidak boleh dilanggar:
 9. **Daftar wilayah** ada di `public/data/wilayah.json` (11 kecamatan, 135 desa),
    di-vendor dari `location-service`. Itu data referensi, bukan hasil panen; aman
    di-commit dan tidak perlu disegarkan tiap bulan.
+
+10. **Tidak semua laporan yang `desaAware` benar-benar berbaris desa.** DALLAP tahunan:
+   51/73 berbaris desa; `Tabel20` (baris kabupaten), `Tabel21` (baris kecamatan), dan
+   `Tabel22D` (template sumber rusak — halaman terfragmentasi, `columns` jadi angka)
+   tidak. Karena dropdown desa aktif per modul, `ReportView` memeriksa apakah data live
+   punya sel yang sama dengan salah satu nama desa di kecamatan itu; kalau tidak, tampilkan
+   banner "Laporan ini tidak dirinci per desa" alih-alih tabel kosong. Jangan mengganti
+   pemeriksaan ini dengan daftar nama laporan hardcoded.
 
 ---
 
@@ -328,6 +344,13 @@ kecuali salah satu dari ini benar: berisi `error`, `filter` tersimpannya berbeda
 filter yang akan dikirim, atau tidak punya `"columnGroups"`. Jadi backfill skema (mis.
 menambah field baru) cukup dijalankan tanpa `--force` — file lama otomatis diambil ulang
 sekali, file yang sudah sesuai skema tidak.
+
+**Kegagalan jaringan tidak menghapus data.** Bila `viewReport` gagal (host mati, koneksi
+putus) dan berkas tujuan sudah ada tanpa `error`, skrip membiarkan berkas itu apa adanya
+dan mencatat `KEEP … dipertahankan` di log; stub error hanya ditulis kalau memang belum
+ada hasil sah. Tanpa aturan ini, satu kali `--force` dengan jaringan bermasalah bisa
+mengganti laporan berisi angka menjadi `rows: []` + `error`. Uji: `python
+scripts/test_snapshot_guard.py` (tanpa jaringan).
 
 **Merge `index.json` dilakukan PER-PERIODE, bukan per-laporan.** Panen parsial
 (`--months 10`, `--skip-annual`, `--max`, `--only`) hanya menyegarkan sebagian periode;
@@ -396,11 +419,17 @@ dicetak. Sinyalnya adalah peringatan di UI (banner kuning + penanda chip, lihat
 `src/components/ReportView.tsx`, `src/components/PeriodPicker.tsx`; ringkasan user-facing
 di README "Label periode basi di dokumen sumber").
 
-**Parser: jangan rusak lagi.** Dua bug yang sudah diperbaiki dan tidak boleh kambuh:
+**Parser: jangan rusak lagi.** Bug yang sudah diperbaiki dan tidak boleh kambuh:
 (1) metadata periode harus menangani baris multi-sel dan pasangan label/nilai terpisah
 (`["PERIODE", ": SEMESTER II 2023"]`) — versi lama melewatinya sehingga label basi tak
 terdeteksi; (2) `is_index_row` harus menerima `/` dan `%` agar baris penomoran kolom
-seperti `6 = 5/4*100` dibuang, bukan bocor sebagai baris data pertama.
+seperti `6 = 5/4*100` dibuang, bukan bocor sebagai baris data pertama; (3) batas header↔data
+bukan hanya "≥2 sel numerik": laporan YAN KB per kecamatan berisi faskes ber-penanda `V`,
+jadi baris data hanya punya **satu** sel numerik (kode faskes) — tanpa aturan tambahan
+(kode `^\d{4,}$` di sel pertama) seluruh baris data ikut jadi header; (4) pemindaian
+metadata hanya berhenti di baris header **penuh** (`len(vals) >= 3`), karena judul
+laporan seperti "JUMLAH TEMPAT PELAYANAN KB ..." juga cocok heuristik header dan
+memotong baris `TAHUN`/wilayah. `python scripts/test_parse_header.py` menguji keempatnya.
 
 **Tabel kepercayaan periode** (detail & bukti di README "Kapan angka boleh dipercaya"):
 
@@ -422,6 +451,32 @@ dalam script; perluas set itu, jangan bikin filter terpisah.
 bulanan dijawab server dengan `"HASIL PENCARIAN DATA TIDAK DITEMUKAN"` untuk Kab.
 Tanah Laut (juga saat `kecamatanId` diisi). File tersimpan bertanda
 `emptyReason: "no-data"` dan UI membedakannya dari tabel kosong biasa.
+
+**`KNOWN_EMPTY` = jangan diambil ulang.** 13 tabel `Dallap-RekapBulanan` (`Tabel1A`,
+`Tabel2*`, `Tabel3*`, `Tabel4*`) dan 8 tabel `YanKB-Tahunan` `Tabel12/13*` selalu dibalas
+body 0 byte (diuji 2026-11: semua bulan, dengan/tanpa kabupaten/kecamatan, html & xlsx).
+Skrip menulis stub `no-data` sekali lalu melewatinya, supaya tiap panen tidak membuang
+4 percobaan × jeda per laporan. `--retry-known-empty` memaksa percobaan ulang; perluas
+`KNOWN_EMPTY` hanya dengan bukti 0 byte yang sama.
+
+**Lembar sambungan tidak bisa diparse.** DALLAP tahunan `Tabel20D`, `Tabel21D`, dan
+`Tabel22D` dikembalikan sebagai dokumen `"LEMBAR SAMBUNGAN … (n)"`: satu tabel matriks
+dipecah ke beberapa halaman, header berulang, dan sel data tersebar antar `<tr>`
+(Tabel20D: 278 KB, 910 `<tr>`, baris `TOTAL 1732 935 …` — tetapi 0 baris utuh; Tabel22D:
+header terbaca sebagai baris angka `2 | 82 | 1`). Kedua parser menandainya
+`emptyReason: "layout-tak-terbaca"` **sejak awal** (deteksi teks `LEMBAR SAMBUNGAN`),
+bukan `no-data`, karena angkanya ada. Jangan menambal dengan heuristik per laporan;
+kalau mau ditampilkan, perlu parser sadar-halaman.
+
+`kecamatanId` tidak mengubah body `Tabel20D`/`21D` (byte-identik), jadi kekosongan itu
+bukan soal filter wilayah.
+
+**Header yang dicetak sebagai tabel terpisah.** ELSIMIL `Catin-Bulanan` `Tabel1`/`Tabel3`
+mencetak baris header di tabel HTML terpisah dari tabel data, dengan origin kolom berbeda
+(header `NO.` di kolom 0, data `1` di kolom 2). Parser saat ini memakai satu grid, sehingga
+label kolom bisa bergeser walau baris datanya benar. Membetulkannya butuh parser sadar-layout
+(pisahkan tabel header vs body, samakan origin kolom) atau jalur `reportType=xlsx`
+(sel sudah terstruktur) — bukan tambalan heuristik.
 
 **Temuan ketersediaan data (diperbarui 2026-10).** Klaim lama "YAN KB & DALLAP
 bulanan kosong" dan "ELSIMIL bulanan identik antar bulan" **tidak lagi berlaku**: itu

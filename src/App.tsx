@@ -70,6 +70,27 @@ export function App() {
     return resolveReport(index, route.module, route.reportName, route.periodKey)
   }, [index, route])
 
+  /**
+   * Laporan lanjutan dalam satu seri (mis. DALLAP-RekapBulanan Tabel1, 1A,
+   * 1B, 1C) — dipakai untuk ekspor gabungan satu Excel.
+   */
+  const series = useMemo<ReportEntry[]>(() => {
+    if (!index || !active) return []
+    const base = active.reportName.replace(/[A-Z]+$/, '')
+    if (!base) return []
+    const sibs = index.reports.filter(
+      (r) =>
+        r.module === active.module &&
+        r.group === active.group &&
+        r.reportCategory === active.reportCategory &&
+        r.reportName.replace(/[A-Z]+$/, '') === base,
+    )
+    if (sibs.length < 2) return []
+    return [...sibs].sort((a, b) =>
+      a.reportName.localeCompare(b.reportName, 'id', { numeric: true }),
+    )
+  }, [index, active])
+
   // Laporan yang diminta tapi tidak ada di katalog: jangan tampilkan halaman
   // kosong, jatuh ke dashboard modul itu.
   const missingReport = route.kind === 'report' && index !== null && active === null
@@ -270,6 +291,7 @@ export function App() {
                 }
                 onDownload={downloadCsv}
                 onBackToDashboard={() => goDashboard(active.module)}
+                series={series}
               />
             ) : (
               <Dashboard

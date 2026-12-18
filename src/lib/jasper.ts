@@ -27,7 +27,7 @@ export type ParsedReport = {
   columnGroups: string[][]
   rows: string[][]
   empty: boolean
-  emptyReason: 'no-data' | 'empty-table' | null
+  emptyReason: 'no-data' | 'empty-table' | 'layout-tak-terbaca' | null
 }
 
 const ENTITIES: Record<string, string> = {
@@ -268,7 +268,10 @@ export function parseReport(html: string): ParsedReport {
   for (const row of grid.slice(0, 24)) {
     const vals = row.filter((v) => v)
     if (vals.length === 0) continue
-    if (isTableHeaderRow(row)) break
+    // Hanya baris judul kolom yang PENUH (>=3 sel). Judul laporan seperti
+    // "JUMLAH TEMPAT PELAYANAN KB" juga cocok heuristik header dan dulu
+    // memotong pemindaian sebelum baris TAHUN/wilayah terbaca.
+    if (vals.length >= 3 && isTableHeaderRow(row)) break
     for (const [k, val] of wilayahPairs(vals)) {
       if (!(k in wilayah)) wilayah[k] = val
     }
@@ -301,6 +304,13 @@ export function parseReport(html: string): ParsedReport {
   }
 
   // --- 3. blok header
+  // Dokumen "LEMBAR SAMBUNGAN" (DALLAP Tabel20D/21D/22D) memecah tabel matriks
+  // ke beberapa halaman; hasilnya bukan tabel utuh. Tandai tak terbaca agar
+  // tidak terbaca "belum ada data".
+  if (flatUpper.includes('LEMBAR SAMBUNGAN')) {
+    return { ...EMPTY, title, subtitle, period, printedPeriod, wilayah, emptyReason: 'layout-tak-terbaca' }
+  }
+
   let headerIdx: number | null = null
   for (let i = 0; i < grid.length; i++) {
     const vals = grid[i].filter((v) => v)
@@ -348,6 +358,13 @@ export function parseReport(html: string): ParsedReport {
   const indexRows: string[][] = []
   let dataStart: number | null = null
 
+  /**
+   * Baris data, bukan lanjutan header.
+   *
+   * `numeric >= 2` saja tidak cukup: laporan YAN KB per kecamatan (Tabel1)
+   * memakai penanda `V`, sehingga baris data hanya punya SATU sel numerik
+   * (kode faskes) dan seluruh baris data ikut terbaca sebagai header.
+   */
   const isDataRow = (row: string[]) => {
     const vals = row.filter((v) => v.trim())
     if (vals.length < 2) return false
@@ -355,6 +372,7 @@ export function parseReport(html: string): ParsedReport {
     if (/^\d{4,}$/.test(vals[0])) return true
     return /^\d{1,4}$/.test(vals[0]) && vals.slice(1).some((v) => /[A-Za-z]{3,}/.test(v))
   }
+
   for (let i = headerIdx; i < grid.length; i++) {
     const row = grid[i]
     if (!row.some((v) => v.trim())) continue
@@ -362,7 +380,7 @@ export function parseReport(html: string): ParsedReport {
       indexRows.push(row)
       continue
     }
-    if (i > headerIdx && row.filter((v) => v && /^[\d.,-]+$/.test(v)).length >= 2) {
+    if (i > headerIdx && isDataRow(row)) {
       dataStart = i
       break
     }
@@ -471,6 +489,35 @@ export function parseReport(html: string): ParsedReport {
     else filledCols.push(indexLabel(i))
   })
   columns = filledCols
+
+  // --- 7. kolom layout (colspan) kembar & kosong dilebur (port
+  // `collapse_layout_columns` di build_snapshot.py).
+  if (columns.length > 0 && rows.length > 0) {
+    const usedCol = (i: number) => rows.some((r) => (r[i] ?? '').trim() !== '')
+    const keepCols: number[] = []
+    let i = 0
+    while (i < columns.length) {
+      keepCols.push(i)
+      let j = i + 1
+      while (
+        j < columns.length &&
+        (columnGroups[j] ?? []).join('\u0000') === (columnGroups[i] ?? []).join('\u0000') &&
+        columns[j] === columns[i] &&
+        !usedCol(j)
+      ) {
+        j++
+      }
+      i = j
+    }
+    while (keepCols.length > 0 && !usedCol(keepCols[keepCols.length - 1])) keepCols.pop()
+    if (keepCols.length > 0 && keepCols.length !== columns.length) {
+      const oldColNumbers = colNumbers
+      columns = keepCols.map((c) => columns[c])
+      columnGroups = keepCols.map((c) => [...(columnGroups[c] ?? [])])
+      rows = rows.map((r) => keepCols.map((c) => r[c] ?? ''))
+      colNumbers = oldColNumbers ? keepCols.map((c) => oldColNumbers[c] ?? '') : null
+    }
+  }
 
   return {
     title,

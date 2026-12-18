@@ -12,7 +12,7 @@
  * instalasi di jaringan lambat. Berkas data masuk cache saat benar-benar dibuka.
  */
 
-const VERSION = 'v1'
+const VERSION = 'v2'
 const SHELL_CACHE = `siga2api-shell-${VERSION}`
 const DATA_CACHE = `siga2api-data-${VERSION}`
 const ASSET_CACHE = `siga2api-assets-${VERSION}`
@@ -72,6 +72,25 @@ async function staleWhileRevalidate(request) {
   return cached ?? (await network) ?? Response.error()
 }
 
+/**
+ * `data/index.json` = katalog snapshot. Ia harus selalu versi terbaru, kalau
+ * tidak footer menampilkan tanggal panen lama dan daftar periode baru tidak
+ * muncul sampai kunjungan kedua. Berkas data lain tetap stale-while-revalidate
+ * (1849 berkas, terlalu mahal untuk selalu menunggu jaringan).
+ */
+async function networkFirstData(request) {
+  const cache = await caches.open(DATA_CACHE)
+  try {
+    const fresh = await fetch(request)
+    if (cacheable(fresh)) cache.put(request, fresh.clone())
+    return fresh
+  } catch {
+    const cached = await cache.match(request)
+    if (cached) return cached
+    throw new Error('offline dan index.json belum tersimpan')
+  }
+}
+
 async function cacheFirst(request) {
   const cache = await caches.open(ASSET_CACHE)
   const cached = await cache.match(request)
@@ -90,6 +109,11 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     event.respondWith(networkFirst(request))
+    return
+  }
+
+  if (url.pathname.endsWith('/data/index.json')) {
+    event.respondWith(networkFirstData(request))
     return
   }
 
